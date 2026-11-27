@@ -102,3 +102,54 @@ def test_avaliacao_sem_amostras_elegiveis_nao_fabrica_metricas(tmp_path, monkeyp
     assert status["validas"] == 0
     assert status["avaliacoes_planejadas"] == 0
     assert (tmp_path / "exec6/ragas/status_avaliacao.json").exists()
+
+
+MSG_DIARIA = ("Error code: 429 - Quota exceeded for metric: generate_content_free_tier_requests, "
+              "limit: 20, description: Generate content requests per day limit exceeded on Free Tier. "
+              "Please retry in 3h8m24.5s.")
+
+
+def test_retry_after_le_tempo_do_corpo_do_gemini():
+    erro = Mock(response=Mock(status_code=429, headers={}))
+    erro.__str__ = lambda self: MSG_DIARIA
+    assert avaliar_ragas.retry_after_segundos(erro, 5) == 3 * 3600 + 8 * 60 + 24.5
+    assert avaliar_ragas.cota_diaria(erro) is True
+    por_minuto = Mock(response=Mock(status_code=429, headers={}))
+    por_minuto.__str__ = lambda self: "429 RESOURCE_EXHAUSTED per minute"
+    assert avaliar_ragas.cota_diaria(por_minuto) is False
+
+
+def test_cota_diaria_interrompe_e_preserva_pendentes_para_retomada(tmp_path, monkeypatch):
+    casos, respostas = criar_entrada(tmp_path)
+    monkeypatch.setattr(avaliar_ragas, "RAIZ", tmp_path)
+    saida = tmp_path / "exec7/ragas/metricas_ragas.csv"
+    chamadas, esperas = [], []
+
+    class ErroDiario(Exception):
+        response = Mock(status_code=429, headers={})
+
+    def avaliacao(resposta, caso, metrica):
+        chamadas.append(metrica)
+        if metrica == "factual_correctness":
+            raise ErroDiario(MSG_DIARIA)
+        return 0.8
+
+    status = avaliar_ragas.avaliar(respostas, saida, evaluate_metric=avaliacao, dormir=esperas.append)
+
+    assert status["estado"] == "interrompida_cota_diaria"
+    assert chamadas == ["faithfulness", "factual_correctness"]
+    assert esperas == []
+    assert status["retomar_apos_s"] == round(3 * 3600 + 8 * 60 + 24.5)
+    assert status["validas"] == 1 and status["falhas"] == 1
+
+    chamadas.clear()
+    final = avaliar_ragas.avaliar(respostas, saida, evaluate_metric=lambda r, c, m: chamadas.append(m) or 0.7)
+    assert final["estado"] == "concluida"
+    assert chamadas == ["factual_correctness", "llm_context_precision_with_reference"]
+
+
+def test_valor_da_metrica_aceita_nome_com_modo():
+    scores = {"factual_correctness(mode=f1)": 0.5}
+    assert avaliar_ragas.valor_da_metrica(scores, "factual_correctness") == 0.5
+    assert avaliar_ragas.valor_da_metrica({"faithfulness": 1.0}, "faithfulness") == 1.0
+    assert avaliar_ragas.valor_da_metrica({"outra": 1.0}, "faithfulness") is None

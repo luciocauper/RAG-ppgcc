@@ -1,0 +1,65 @@
+{
+  "modelo_configurado": "gemini-3.5-flash",
+  "versao_ragas": "0.2.15",
+  "metricas": [
+    "faithfulness",
+    "factual_correctness",
+    "llm_context_precision_with_reference"
+  ],
+  "rpm_configurado": 2,
+  "amostras_elegiveis": 16,
+  "casos_elegiveis": [
+    "CT01",
+    "CT02",
+    "CT03",
+    "CT04",
+    "CT05",
+    "CT06",
+    "CT07",
+    "CT08",
+    "CT09",
+    "CT12",
+    "CT13",
+    "CT20",
+    "CT22",
+    "CT23",
+    "CT24",
+    "CT25"
+  ],
+  "amostras_excluidas": {
+    "caso_nao_elegivel": 23
+  },
+  "avaliacoes_planejadas": 48,
+  "retomada": true,
+  "inicio_em": "2026-11-04T04:42:26.974646+00:00",
+  "atualizado_em": "2026-11-27T14:59:34.358045+00:00",
+  "concluido_em": "2026-11-27T14:59:34.353501+00:00",
+  "validas": 5,
+  "falhas": 1,
+  "ausentes": 3,
+  "estado": "interrompida_cota_diaria",
+  "modelo_servido": "gemini-3.5-flash",
+  "avaliacoes_concluidas": 9,
+  "por_metrica": {
+    "faithfulness": {
+      "validos": 3,
+      "falhas": 0,
+      "ausentes": 0,
+      "media": 0.916667
+    },
+    "factual_correctness": {
+      "validos": 0,
+      "falhas": 0,
+      "ausentes": 3,
+      "media": null
+    },
+    "llm_context_precision_with_reference": {
+      "validos": 2,
+      "falhas": 1,
+      "ausentes": 0,
+      "media": 0.916667
+    }
+  },
+  "retomar_apos_s": 61092,
+  "mensagem_interrupcao": "Error code: 429 - [{'error': {'code': 429, 'message': 'You exceeded your current quota, please check your plan and billing details. For more information on this error, head to: https://aistudio.google.com/docs/rate-limits. To monitor your current usage, head to: https://ai.dev/rate-limit. \\n* Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_free_tier_requests, limit: 20, model: gemini-3.6-flash, description: Generate content requests per day limit exceeded on Free Tier. See https://aistudio.google.com/docs/rate-limits.\\nPlease retry in 16h58m11.630162299s.', 'status': 'RESOURCE_EXHAUSTED', 'details': [{'@type': 'type.googleapis.com/google.rpc.Help', 'links': [{'description': 'Learn more about Gemini API quotas', 'url': 'https://aistudio.google.com/docs/rate-limits'}]}, {'@type': 'type.googleapis.com/google.rpc.QuotaFailure', 'violations': [{'description': 'Generate content requests per day limit exceeded on Free Tier. See https://aistudio.google.com/docs/ra"
+}

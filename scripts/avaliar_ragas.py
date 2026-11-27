@@ -87,6 +87,31 @@ def criar_llm_juiz(rpm=None, modelo=None):
     )), model
 
 
+def verificar_modelo_servido(llm):
+    """Faz uma chamada mínima e devolve o nome do modelo informado pela API."""
+    resposta = llm.langchain_llm.invoke("Responda apenas: ok")
+    metadados = getattr(resposta, "response_metadata", {}) or {}
+    return metadados.get("model_name") or metadados.get("model") or "não informado"
+
+
+def cota_diaria(erro):
+    """Indica 429 por limite diário (não adianta esperar segundos; só no dia seguinte)."""
+    texto = str(erro).lower()
+    return classificar_erro(erro) == "quota" and ("per day" in texto or "perday" in texto)
+
+
+def _retry_no_corpo(texto):
+    """Extrai 'retry in 3h8m24.1s' ou '"retryDelay": "30s"' do corpo do erro do Gemini."""
+    achado = re.search(r"retry in ((?:\d+h)?(?:\d+m)?(?:[\d.]+s)?)", texto, re.I)
+    achado = achado or re.search(r"retryDelay['\"]?\s*:\s*['\"]([\d.]+s)", texto)
+    if not achado or not achado.group(1):
+        return None
+    partes = dict.fromkeys("hms", 0.0)
+    for valor, unidade in re.findall(r"([\d.]+)([hms])", achado.group(1)):
+        partes[unidade] = float(valor)
+    return partes["h"] * 3600 + partes["m"] * 60 + partes["s"]
+
+
 def retry_after_segundos(erro, rpm):
     response = getattr(erro, "response", None)
     headers = getattr(response, "headers", {}) or {}
@@ -105,6 +130,9 @@ def retry_after_segundos(erro, rpm):
                 return max(0.0, (parsedate_to_datetime(valor) - datetime.now(timezone.utc)).total_seconds())
             except (TypeError, ValueError, OverflowError):
                 pass
+    no_corpo = _retry_no_corpo(str(erro))
+    if no_corpo is not None:
+        return no_corpo
     return 60 / rpm
 
 
@@ -173,6 +201,14 @@ def _atualizar_contagens(status, linhas, chaves):
     status["por_metrica"] = _resumo_metricas(atuais)
 
 
+def valor_da_metrica(scores, nome_metrica):
+    """Ragas 0.2.15 renomeia métricas com modo, p.ex. 'factual_correctness(mode=f1)'."""
+    for chave, valor in scores.items():
+        if chave == nome_metrica or chave.startswith(nome_metrica + "("):
+            return valor
+    return None
+
+
 def _executar_metrica(amostra, caso, nome_metrica, llm, run_config):
     from ragas import EvaluationDataset, evaluate
     from ragas.dataset_schema import SingleTurnSample
@@ -197,7 +233,7 @@ def _executar_metrica(amostra, caso, nome_metrica, llm, run_config):
         raise_exceptions=True,
         show_progress=False,
     )
-    valor = result.scores[0].get(nome_metrica)
+    valor = valor_da_metrica(result.scores[0], nome_metrica)
     if valor is None or not math.isfinite(float(valor)):
         return None
     return float(valor)
@@ -257,6 +293,19 @@ def avaliar(caminho_resultados, saida, caso_id=None, limite=None, retomar=True,
         try:
             llm, modelo_configurado = criar_llm_juiz(rpm=rpm, modelo=modelo_configurado)
             status["modelo_configurado"] = modelo_configurado
+            try:
+                status["modelo_servido"] = verificar_modelo_servido(llm)
+            except Exception as erro:
+                if cota_diaria(erro):
+                    status["estado"] = "interrompida_cota_diaria"
+                    status["retomar_apos_s"] = round(retry_after_segundos(erro, rpm))
+                    status["mensagem_interrupcao"] = mensagem_segura(erro)
+                    _salvar_progresso(saida, caminho_status, linhas, status)
+                    return status
+                raise
+            if not str(status["modelo_servido"]).startswith(modelo_configurado):
+                print(f"AVISO: modelo configurado {modelo_configurado}, "
+                      f"mas a API respondeu como {status['modelo_servido']}.")
             run_config = RunConfig(
                 max_workers=1,
                 max_retries=1,
@@ -277,7 +326,10 @@ def avaliar(caminho_resultados, saida, caso_id=None, limite=None, retomar=True,
 
     avaliacao_num = 0
     chaves_selecionadas = []
+    interrompida = False
     for resposta, caso in amostras:
+        if interrompida:
+            break
         rodada = str(resposta.get("rodada", 1))
         for metrica in METRICAS:
             avaliacao_num += 1
@@ -295,6 +347,7 @@ def avaliar(caminho_resultados, saida, caso_id=None, limite=None, retomar=True,
                 "atualizado_em": _agora(),
             }
             espera_cota = None
+            diaria = False
             try:
                 valor = evaluate_metric(resposta, caso, metrica)
                 if valor is None or not math.isfinite(float(valor)):
@@ -312,6 +365,7 @@ def avaliar(caminho_resultados, saida, caso_id=None, limite=None, retomar=True,
                 )
                 if registro["tipo_erro"] == "quota":
                     espera_cota = retry_after_segundos(erro, rpm)
+                    diaria = cota_diaria(erro)
                 status["falhas"] += 1
             registro["atualizado_em"] = _agora()
             linhas[chave] = registro
@@ -319,11 +373,20 @@ def avaliar(caminho_resultados, saida, caso_id=None, limite=None, retomar=True,
             _atualizar_contagens(status, linhas, chaves_selecionadas)
             _salvar_progresso(saida, caminho_status, linhas, status)
             print(f"Ragas {avaliacao_num}/{total}: {resposta['caso_id']} · {metrica} · {registro['status']}")
+            if diaria:
+                # Cota diária esgotada: continuar só geraria 429 em série. Retome amanhã.
+                status["retomar_apos_s"] = round(espera_cota)
+                status["mensagem_interrupcao"] = registro["mensagem"]
+                interrompida = True
+                break
             if espera_cota is not None and avaliacao_num < total:
                 dormir(espera_cota)
 
     _atualizar_contagens(status, linhas, chaves_selecionadas)
-    status["estado"] = "concluida" if status["validas"] == total else "parcial"
+    if interrompida:
+        status["estado"] = "interrompida_cota_diaria"
+    else:
+        status["estado"] = "concluida" if status["validas"] == total else "parcial"
     status["concluido_em"] = _agora()
     _salvar_progresso(saida, caminho_status, linhas, status)
     return status
@@ -342,6 +405,11 @@ def main(argv=None):
                      not args.sem_retomada, args.rpm)
     print(f"Ragas: {status['estado']} · válidas={status['validas']} · falhas={status['falhas']} · "
           f"ausentes={status['ausentes']} · status={args.saida.parent / 'status_avaliacao.json'}")
+    if status.get("modelo_servido"):
+        print(f"Modelo configurado: {status['modelo_configurado']} · servido pela API: {status['modelo_servido']}")
+    if status["estado"] == "interrompida_cota_diaria":
+        horas = status.get("retomar_apos_s", 0) / 3600
+        print(f"Cota diária esgotada. Rode o mesmo comando daqui a ~{horas:.1f} h para retomar.")
     return 0 if status["estado"] in ("concluida", "sem_amostras_elegiveis") else 2
 
 
