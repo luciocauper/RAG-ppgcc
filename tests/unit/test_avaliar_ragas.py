@@ -90,6 +90,48 @@ def test_classifica_cota_api_e_processamento():
     assert avaliar_ragas.classificar_erro(ValueError("bad sample")) == "processamento"
 
 
+def test_juiz_gpt6_omite_parametros_incompativeis(monkeypatch):
+    monkeypatch.setenv("RAGAS_LLM_API_KEY", "chave-de-teste")
+    juiz, modelo = avaliar_ragas.criar_llm_juiz(rpm=2, modelo="gpt-6.2-sol")
+
+    # Simula os valores que o Ragas 0.2.15 injeta antes de cada chamada.
+    juiz.langchain_llm.n = 1
+    juiz.langchain_llm.temperature = 1e-8
+    parametros = juiz.langchain_llm._default_params
+
+    assert modelo == "gpt-6.2-sol"
+    assert "n" not in parametros
+    assert "temperature" not in parametros
+
+
+def test_execucao_pode_selecionar_uma_unica_metrica(tmp_path, monkeypatch):
+    casos, respostas = criar_entrada(tmp_path)
+    monkeypatch.setattr(avaliar_ragas, "RAIZ", tmp_path)
+    chamadas = []
+
+    status = avaliar_ragas.avaliar(
+        respostas,
+        tmp_path / "ragas/metricas.csv",
+        evaluate_metric=lambda resposta, caso, metrica: chamadas.append(metrica) or 0.5,
+        metricas=["factual_correctness"],
+    )
+
+    assert chamadas == ["factual_correctness"]
+    assert status["metricas"] == ["factual_correctness"]
+    assert status["avaliacoes_planejadas"] == 1
+    assert status["estado"] == "concluida"
+
+
+def test_extrai_nome_decorado_da_factual_correctness():
+    score = {"factual_correctness(mode=f1)": 0.8}
+
+    valor = avaliar_ragas._extrair_valor_metrica(
+        score, "factual_correctness"
+    )
+
+    assert valor == 0.8
+
+
 def test_avaliacao_sem_amostras_elegiveis_nao_fabrica_metricas(tmp_path, monkeypatch):
     _, respostas = criar_entrada(tmp_path)
     monkeypatch.setattr(avaliar_ragas, "RAIZ", tmp_path)

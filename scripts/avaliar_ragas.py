@@ -77,11 +77,23 @@ def criar_llm_juiz(rpm=None, modelo=None):
         max_bucket_size=1,
     )
     model = modelo or os.getenv("RAGAS_LLM_MODEL", "gemini-3.5-flash")
-    return LangchainLLMWrapper(ChatOpenAI(
+
+    class ChatOpenAIJuiz(ChatOpenAI):
+        """Remove parâmetros que os modelos GPT-6 de raciocínio não aceitam."""
+
+        @property
+        def _default_params(self):
+            params = super()._default_params
+            if self.model_name.startswith("gpt-6"):
+                # O Ragas 0.2.15 força estes atributos a cada avaliação.
+                params.pop("n", None)
+                params.pop("temperature", None)
+            return params
+
+    return LangchainLLMWrapper(ChatOpenAIJuiz(
         model=model,
         base_url=os.getenv("RAGAS_LLM_BASE_URL") or None,
         api_key=os.getenv("RAGAS_LLM_API_KEY") or None,
-        temperature=0,
         max_retries=0,
         rate_limiter=rate_limiter,
     )), model
@@ -148,9 +160,9 @@ def _salvar_progresso(caminho_csv, caminho_status, linhas, status):
     status_temp.replace(caminho_status)
 
 
-def _resumo_metricas(registros):
+def _resumo_metricas(registros, metricas=METRICAS):
     resumo = {}
-    for metrica in METRICAS:
+    for metrica in metricas:
         correspondentes = [r for r in registros if r.get("metrica") == metrica]
         validos = [float(r["valor"]) for r in correspondentes
                    if r.get("status") == "calculada" and r.get("valor") not in (None, "")]
@@ -170,7 +182,24 @@ def _atualizar_contagens(status, linhas, chaves):
     status["falhas"] = sum(r.get("status") in ("erro_cota", "erro_api", "erro_processamento") for r in atuais)
     status["ausentes"] = sum(r.get("status") == "ausente" for r in atuais)
     status["validas"] = sum(r.get("status") == "calculada" and r.get("valor") not in (None, "") for r in atuais)
-    status["por_metrica"] = _resumo_metricas(atuais)
+    status["por_metrica"] = _resumo_metricas(atuais, status["metricas"])
+
+
+def _extrair_valor_metrica(score, nome_resultado):
+    if nome_resultado not in score:
+        decoradas = [chave for chave in score if chave.startswith(f"{nome_resultado}(")]
+        if len(decoradas) != 1:
+            raise ValueError(
+                f"Ragas não retornou uma chave inequívoca para {nome_resultado}; "
+                f"chaves={sorted(score)}."
+            )
+        nome_resultado = decoradas[0]
+    valor = score[nome_resultado]
+    if valor is None:
+        raise ValueError(f"Ragas retornou None para {nome_resultado}.")
+    if not math.isfinite(float(valor)):
+        raise ValueError(f"Ragas retornou valor não finito para {nome_resultado}: {valor!r}.")
+    return float(valor)
 
 
 def _executar_metrica(amostra, caso, nome_metrica, llm, run_config):
@@ -189,27 +218,31 @@ def _executar_metrica(amostra, caso, nome_metrica, llm, run_config):
         retrieved_contexts=amostra["contextos"],
         reference=caso["resposta_referencia"],
     )
+    metrica = metricas[nome_metrica]()
     result = evaluate(
         dataset=EvaluationDataset(samples=[sample]),
-        metrics=[metricas[nome_metrica]()],
+        metrics=[metrica],
         llm=llm,
         run_config=run_config,
         raise_exceptions=True,
         show_progress=False,
     )
-    valor = result.scores[0].get(nome_metrica)
-    if valor is None or not math.isfinite(float(valor)):
-        return None
-    return float(valor)
+    if not result.scores:
+        raise ValueError(f"Ragas não retornou scores para {nome_metrica}.")
+    return _extrair_valor_metrica(result.scores[0], metrica.name)
 
 
 def avaliar(caminho_resultados, saida, caso_id=None, limite=None, retomar=True,
-            rpm=None, evaluate_metric=None, dormir=time.sleep):
+            rpm=None, evaluate_metric=None, dormir=time.sleep, metricas=None):
     from importlib.metadata import version
     from ragas import RunConfig
 
     caminho_resultados, saida = Path(caminho_resultados), Path(saida)
     caminho_status = saida.parent / "status_avaliacao.json"
+    metricas = tuple(metricas or METRICAS)
+    invalidas = set(metricas) - set(METRICAS)
+    if invalidas:
+        raise ValueError(f"Métricas inválidas: {', '.join(sorted(invalidas))}")
     rpm = int(os.getenv("RAGAS_RPM", "5")) if rpm is None else rpm
     modelo_configurado = os.getenv("RAGAS_LLM_MODEL", "gemini-3.5-flash")
     amostras, excluidas = carregar_amostras(caminho_resultados, caso_id=caso_id, limite=limite)
@@ -226,14 +259,14 @@ def avaliar(caminho_resultados, saida, caso_id=None, limite=None, retomar=True,
         anterior = json.loads(caminho_status.read_text(encoding="utf-8"))
         if (anterior.get("modelo_configurado") != modelo_configurado
                 or anterior.get("versao_ragas") != versao_ragas
-                or anterior.get("metricas") != list(METRICAS)):
+                or anterior.get("metricas") != list(metricas)):
             raise ValueError("Modelo, versão ou métricas diferem do progresso salvo; use --sem-retomada ou outro caminho.")
 
-    total = len(amostras) * len(METRICAS)
+    total = len(amostras) * len(metricas)
     status = {
         "modelo_configurado": modelo_configurado,
         "versao_ragas": versao_ragas,
-        "metricas": list(METRICAS),
+        "metricas": list(metricas),
         "rpm_configurado": rpm,
         "amostras_elegiveis": len(amostras),
         "casos_elegiveis": sorted({r["caso_id"] for r, _ in amostras}),
@@ -279,7 +312,7 @@ def avaliar(caminho_resultados, saida, caso_id=None, limite=None, retomar=True,
     chaves_selecionadas = []
     for resposta, caso in amostras:
         rodada = str(resposta.get("rodada", 1))
-        for metrica in METRICAS:
+        for metrica in metricas:
             avaliacao_num += 1
             chave = (resposta["caso_id"], rodada, metrica)
             chaves_selecionadas.append(chave)
@@ -334,12 +367,14 @@ def main(argv=None):
     parser.add_argument("--resultados", type=Path, default=RAIZ / os.getenv("RESULTADOS_JSONL", "results/respostas.jsonl"))
     parser.add_argument("--saida", type=Path, default=RAIZ / "results/metricas_ragas.csv")
     parser.add_argument("--caso-id")
+    parser.add_argument("--metrica", action="append", choices=METRICAS,
+                        help="Avalia somente esta métrica; pode ser repetido.")
     parser.add_argument("--limite", type=int)
     parser.add_argument("--rpm", type=int, default=int(os.getenv("RAGAS_RPM", "5")))
     parser.add_argument("--sem-retomada", action="store_true")
     args = parser.parse_args(argv)
     status = avaliar(args.resultados, args.saida, args.caso_id, args.limite,
-                     not args.sem_retomada, args.rpm)
+                     not args.sem_retomada, args.rpm, metricas=args.metrica)
     print(f"Ragas: {status['estado']} · válidas={status['validas']} · falhas={status['falhas']} · "
           f"ausentes={status['ausentes']} · status={args.saida.parent / 'status_avaliacao.json'}")
     return 0 if status["estado"] in ("concluida", "sem_amostras_elegiveis") else 2
